@@ -22,6 +22,7 @@ const IOS_BRIDGE_CONTROL_REQUEST_PATH = "/__mobile_harness/control/request";
 const IOS_BRIDGE_CONTROL_NEXT_PATH = "/__mobile_harness/control/next";
 const IOS_BRIDGE_CONTROL_RESULT_PATH = "/__mobile_harness/control/result";
 const IOS_BRIDGE_COLLECTOR_STATE_FILE = "ios-bridge-collector.json";
+const IOS_BRIDGE_COLLECTOR_DEBUG_FILE = "ios-bridge-collector-debug.log";
 const IOS_BRIDGE_COLLECTOR_PROTOCOL_VERSION = 2;
 
 type CollectorState = {
@@ -93,6 +94,27 @@ const pendingResultsByCommandId = new Map<string, BridgePendingResult>();
 
 const collectorStatePath = () =>
   path.join(getHarnessRootPath(), IOS_BRIDGE_COLLECTOR_STATE_FILE);
+const collectorDebugPath = () =>
+  path.join(getHarnessRootPath(), IOS_BRIDGE_COLLECTOR_DEBUG_FILE);
+
+const appendCollectorDebug = async (
+  event: string,
+  details: Record<string, unknown> = {},
+) => {
+  try {
+    await Bun.write(
+      collectorDebugPath(),
+      `${JSON.stringify({
+        timestamp: new Date().toISOString(),
+        event,
+        ...details,
+      })}\n`,
+      { createPath: true, append: true },
+    );
+  } catch {
+    // Ignore debug logging failures.
+  }
+};
 
 const isPidRunning = (pid?: number) => {
   if (!pid) {
@@ -305,6 +327,11 @@ const enqueueBridgeCommand = (
   appId: string,
   command: BridgeControlCommand,
 ) => {
+  void appendCollectorDebug("enqueue_command", {
+    appId,
+    commandId: command.id,
+    kind: command.kind,
+  });
   const waiters = waitingCommandPollsByAppId.get(appId);
   if (waiters && waiters.length > 0) {
     const waiter = waiters.shift();
@@ -323,20 +350,34 @@ const awaitNextBridgeCommand = async (
   appId: string,
   timeoutMs: number,
 ): Promise<BridgeControlCommand | null> => {
+  void appendCollectorDebug("poll_next_start", {
+    appId,
+    timeoutMs,
+    queued: pendingCommandsByAppId.get(appId)?.length ?? 0,
+  });
   const queue = pendingCommandsByAppId.get(appId);
   if (queue && queue.length > 0) {
     const next = queue.shift() ?? null;
     if (queue.length === 0) {
       pendingCommandsByAppId.delete(appId);
     }
+    void appendCollectorDebug("poll_next_hit_queue", {
+      appId,
+      commandId: next?.id ?? null,
+      remaining: queue.length,
+    });
     return next;
   }
 
   return await new Promise<BridgeControlCommand | null>((resolve) => {
+    const waiter = (command: BridgeControlCommand | null) => {
+      clearTimeout(timer);
+      resolve(command);
+    };
     const timer = setTimeout(() => {
       const waiters = waitingCommandPollsByAppId.get(appId);
       if (waiters) {
-        const index = waiters.indexOf(resolve);
+        const index = waiters.indexOf(waiter);
         if (index >= 0) {
           waiters.splice(index, 1);
         }
@@ -344,14 +385,12 @@ const awaitNextBridgeCommand = async (
           waitingCommandPollsByAppId.delete(appId);
         }
       }
+      void appendCollectorDebug("poll_next_timeout", { appId });
       resolve(null);
     }, timeoutMs);
 
     const waiters = waitingCommandPollsByAppId.get(appId) ?? [];
-    waiters.push((command) => {
-      clearTimeout(timer);
-      resolve(command);
-    });
+    waiters.push(waiter);
     waitingCommandPollsByAppId.set(appId, waiters);
   });
 };
@@ -360,9 +399,16 @@ const awaitBridgeControlResult = async (
   command: BridgeControlCommand,
   timeoutMs: number,
 ) => {
+  void appendCollectorDebug("await_result_start", {
+    commandId: command.id,
+    timeoutMs,
+  });
   return await new Promise<BridgeControlResultBody>((resolve) => {
     const timer = setTimeout(() => {
       pendingResultsByCommandId.delete(command.id);
+      void appendCollectorDebug("await_result_timeout", {
+        commandId: command.id,
+      });
       resolve({
         commandId: command.id,
         ok: false,
@@ -381,6 +427,11 @@ const awaitBridgeControlResult = async (
 };
 
 const resolveBridgeControlResult = (payload: BridgeControlResultBody) => {
+  void appendCollectorDebug("resolve_result", {
+    appId: payload.appId ?? null,
+    commandId: payload.commandId ?? null,
+    ok: payload.ok ?? null,
+  });
   if (!payload.commandId) {
     return false;
   }
@@ -532,6 +583,7 @@ export const runIOSBridgeCollector = async () => {
         url.pathname === IOS_BRIDGE_CONTROL_NEXT_PATH
       ) {
         const appId = url.searchParams.get("appId") ?? "";
+        void appendCollectorDebug("http_control_next", { appId });
         const timeoutMs = Number(url.searchParams.get("timeoutMs") ?? "25000");
         if (!appId) {
           return new Response("missing appId", { status: 400 });
@@ -567,6 +619,11 @@ export const runIOSBridgeCollector = async () => {
           return new Response("invalid control request", { status: 400 });
         }
 
+        void appendCollectorDebug("http_control_request", {
+          appId: payload.appId,
+          timeoutMs: payload.timeoutMs ?? null,
+        });
+
         const command: BridgeControlCommand = {
           id: crypto.randomUUID(),
           kind: "eval",
@@ -599,6 +656,11 @@ export const runIOSBridgeCollector = async () => {
           return new Response("invalid json", { status: 400 });
         }
 
+        void appendCollectorDebug("http_control_result", {
+          appId: payload.appId ?? null,
+          commandId: payload.commandId ?? null,
+          ok: payload.ok ?? null,
+        });
         resolveBridgeControlResult(payload);
         return new Response(null, { status: 204 });
       }
@@ -617,6 +679,10 @@ export const runIOSBridgeCollector = async () => {
         return new Response("invalid json", { status: 400 });
       }
 
+      void appendCollectorDebug("http_collect", {
+        appId: payload.appId ?? null,
+        kind: payload.event?.kind ?? null,
+      });
       await handleEnvelope(payload);
       return new Response(null, { status: 204 });
     },

@@ -261,7 +261,7 @@ class MobileHarnessBridgeViewController: CAPBridgeViewController, WKScriptMessag
         components.path = "/__mobile_harness/control/next"
         components.queryItems = [
             URLQueryItem(name: "appId", value: Bundle.main.bundleIdentifier ?? ""),
-            URLQueryItem(name: "timeoutMs", value: "25000"),
+            URLQueryItem(name: "timeoutMs", value: "1000"),
         ]
         return components.url
     }
@@ -524,29 +524,38 @@ true;
 
     private func pollForBridgeCommand(after delay: TimeInterval) {
         guard mobileHarnessCommandPollingActive else {
+            NSLog("mobile-harness iOS control polling inactive")
             return
         }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, self.mobileHarnessCommandPollingActive else {
+                NSLog("mobile-harness iOS control polling cancelled before dispatch")
                 return
             }
 
             guard let nextURL = self.activeControlNextURL() else {
+                NSLog("mobile-harness iOS control missing next URL")
                 self.pollForBridgeCommand(after: 1.0)
                 return
             }
 
+            NSLog("mobile-harness iOS control polling %@", nextURL.absoluteString)
+
             self.collectorSession.dataTask(with: nextURL) { data, response, error in
                 if error != nil {
+                    NSLog("mobile-harness iOS control poll error: %@", error!.localizedDescription)
                     self.pollForBridgeCommand(after: 1.0)
                     return
                 }
 
                 guard let httpResponse = response as? HTTPURLResponse else {
+                    NSLog("mobile-harness iOS control poll missing HTTP response")
                     self.pollForBridgeCommand(after: 1.0)
                     return
                 }
+
+                NSLog("mobile-harness iOS control poll status %ld", httpResponse.statusCode)
 
                 if httpResponse.statusCode == 204 {
                     self.pollForBridgeCommand(after: 0.0)
@@ -554,6 +563,7 @@ true;
                 }
 
                 guard httpResponse.statusCode == 200, let data else {
+                    NSLog("mobile-harness iOS control unexpected status %ld", httpResponse.statusCode)
                     self.pollForBridgeCommand(after: 1.0)
                     return
                 }
@@ -562,14 +572,17 @@ true;
                     guard
                         let payload = try JSONSerialization.jsonObject(with: data, options: []) as? [String: Any]
                     else {
+                        NSLog("mobile-harness iOS control invalid payload json object")
                         self.pollForBridgeCommand(after: 0.25)
                         return
                     }
 
+                    NSLog("mobile-harness iOS control received command %@", String(describing: payload["id"]))
                     DispatchQueue.main.async {
                         self.executeControlCommand(payload)
                     }
                 } catch {
+                    NSLog("mobile-harness iOS control JSON decode failed: %@", error.localizedDescription)
                     self.pollForBridgeCommand(after: 0.25)
                 }
             }.resume()
